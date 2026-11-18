@@ -1,6 +1,7 @@
 import { ItemView, setIcon, type HoverPopover, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type { NodeActions } from "./actions";
-import { compareNodes, forest, nameOf, neighborhood, outline, type OutlineItem, type Subgraph } from "./graph";
+import { NO_FILTER, filterGraph, filterSummary, isFilterActive, normalizeFilter, parseTags, type ViewFilter } from "./filter";
+import { compareNodes, forest, nameOf, neighborhood, outline, type Graph, type OutlineItem, type Subgraph } from "./graph";
 import { layout } from "./layout";
 import { log } from "./log";
 import type BtocPlugin from "./main";
@@ -20,6 +21,8 @@ interface TreeViewState {
 	/** When pinned the view stays on its note instead of following the active one. */
 	pinned: boolean;
 	focus: string | null;
+	/** Which notes this view draws; saved with the workspace, so each view remembers its own. */
+	filter: ViewFilter;
 }
 
 /** The sidebar view: a toolbar over either the drawn tree or the outline. */
@@ -45,6 +48,23 @@ export class TreeView extends ItemView {
 	private matchIndex = -1;
 	/** Matches in the vault that this tree does not show; only looked for when the tree has none. */
 	private elsewhere: string[] = [];
+	private filterEl: HTMLElement | null = null;
+	private filterStatusEl: HTMLElement | null = null;
+	private folderInput: HTMLInputElement | null = null;
+	private tagInput: HTMLInputElement | null = null;
+	private attachmentsCheck: HTMLInputElement | null = null;
+	private unlinkedCheck: HTMLInputElement | null = null;
+	private filterOpen = false;
+	private filterTimer: number | null = null;
+	/** The filtered graph, kept until the vault's graph or the filter changes. */
+	private filtered: { source: Graph; key: string; graph: Graph } | null = null;
+	/** The tags each note had when the tag filter last looked, to notice when a note's tags change. */
+	private tagsSeen = new Map<string, string>();
+	private readTags = (id: string): string[] => {
+		const tags = this.plugin.graph.tagsOf(id);
+		this.tagsSeen.set(id, tags.join("\u0000"));
+		return tags;
+	};
 
 	private actions: NodeActions = {
 		open: (id, evt) => void this.plugin.openNode(id, evt),
@@ -65,6 +85,7 @@ export class TreeView extends ItemView {
 			down: s.levelsDown,
 			pinned: !s.followActiveNote,
 			focus: plugin.app.workspace.getActiveFile()?.path ?? null,
+			filter: { ...NO_FILTER },
 		};
 	}
 
@@ -84,6 +105,8 @@ export class TreeView extends ItemView {
 		this.contentEl.addClass("btoc-view");
 		this.toolbarEl = this.contentEl.createDiv({ cls: "btoc-toolbar", attr: { role: "group", "aria-label": "Tree view controls" } });
 		this.buildSearchBar(this.contentEl.createDiv({ cls: "btoc-searchbar" }));
+		this.filterEl = this.contentEl.createDiv({ cls: "btoc-filter is-hidden", attr: { role: "group", "aria-label": "Filters" } });
+		this.buildFilterPanel(this.filterEl);
 		this.bodyEl = this.contentEl.createDiv({ cls: "btoc-body" });
 		this.buildToolbar(this.toolbarEl);
 		// "/" or Ctrl/Cmd+F anywhere in the view goes to the search box. Only while the view has focus.
@@ -100,6 +123,11 @@ export class TreeView extends ItemView {
 		this.countOpenAndMaybeAsk();
 
 		this.registerEvent(this.plugin.graph.on("changed", () => this.render()));
+		// Tags are not part of the graph, so a tag filter has to notice tag edits itself.
+		this.registerEvent(this.app.metadataCache.on("changed", (file) => this.tagsMayHaveChanged(file.path)));
+		this.register(() => {
+			if (this.filterTimer !== null) window.clearTimeout(this.filterTimer);
+		});
 		this.registerEvent(this.app.workspace.on("file-open", (file) => this.followActive(file?.path ?? null)));
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => this.followActive(this.app.workspace.getActiveFile()?.path ?? null)),
@@ -129,6 +157,7 @@ export class TreeView extends ItemView {
 			if (s.down !== undefined) this.state.down = clampLevels(s.down, this.state.down);
 			if (typeof s.pinned === "boolean") this.state.pinned = s.pinned;
 			if (typeof s.focus === "string") this.state.focus = s.focus;
+			if (s.filter !== undefined) this.state.filter = normalizeFilter(s.filter);
 		}
 		if (this.bodyEl) this.render();
 		await super.setState(state, result);
@@ -235,6 +264,11 @@ export class TreeView extends ItemView {
 		};
 		button("search:prev", "chevron-up", () => this.stepSearch(-1));
 		button("search:next", "chevron-down", () => this.stepSearch(1));
+		button("filter", "filter", () => {
+			this.filterOpen = !this.filterOpen;
+			this.syncToolbar();
+			if (this.filterOpen) this.folderInput?.focus();
+		});
 
 		input.addEventListener("input", () => {
 			this.query = input.value;
@@ -258,6 +292,81 @@ export class TreeView extends ItemView {
 				}
 			}
 		});
+	}
+
+	private buildFilterPanel(panel: HTMLElement): void {
+		const text = (label: string, placeholder: string, key: "folders" | "tags") => {
+			const row = panel.createEl("label", { cls: "btoc-filter-row" });
+			row.createSpan({ cls: "btoc-filter-label", text: label });
+			const input = row.createEl("input", { type: "text", attr: { placeholder, spellcheck: "false" } });
+			const commit = () => {
+				if (this.filterTimer !== null) window.clearTimeout(this.filterTimer);
+				this.filterTimer = null;
+				this.setFilter({ [key]: input.value });
+			};
+			// Redraw shortly after typing stops, and at once on Enter or when the box is left.
+			input.addEventListener("input", () => {
+				if (this.filterTimer !== null) window.clearTimeout(this.filterTimer);
+				this.filterTimer = window.setTimeout(commit, 300);
+			});
+			input.addEventListener("change", commit);
+			return input;
+		};
+		this.folderInput = text("Folders", "Courses, Projects/2026", "folders");
+		this.tagInput = text("Tags", "#course, #project", "tags");
+		const checks = panel.createDiv({ cls: "btoc-filter-checks" });
+		const check = (label: string, title: string, key: "hideAttachments" | "hideUnlinked") => {
+			const row = checks.createEl("label", { cls: "btoc-filter-check", attr: { title } });
+			const input = row.createEl("input", { type: "checkbox" });
+			row.createSpan({ text: label });
+			input.addEventListener("change", () => this.setFilter({ [key]: input.checked }));
+			return input;
+		};
+		this.attachmentsCheck = check("Hide attachments", "Leave out linked files that are not notes, such as PDFs and images", "hideAttachments");
+		this.unlinkedCheck = check("Hide notes left on their own", "Leave out notes whose parents and children were all filtered out", "hideUnlinked");
+		const foot = panel.createDiv({ cls: "btoc-filter-foot" });
+		this.filterStatusEl = foot.createSpan({ cls: "btoc-filter-status", attr: { role: "status", "aria-live": "polite" } });
+		foot.createEl("button", { text: "Clear filters", attr: { type: "button" } }).addEventListener("click", () => this.setFilter({ ...NO_FILTER }));
+	}
+
+	/** Changes this view's filter, redraws, and has the workspace remember it. */
+	private setFilter(change: Partial<ViewFilter>): void {
+		const next = { ...this.state.filter, ...change };
+		if (JSON.stringify(next) === JSON.stringify(this.state.filter)) return;
+		this.state.filter = next;
+		this.render();
+		this.app.workspace.requestSaveLayout();
+	}
+
+	/**
+	 * The graph this view draws from: the vault's graph with this view's filter applied. The note
+	 * the view is centred on is never filtered out.
+	 */
+	private visibleGraph(all: Graph, focus: string | null): Graph {
+		const filter = this.state.filter;
+		if (!isFilterActive(filter)) return all;
+		const key = JSON.stringify(filter);
+		if (!this.filtered || this.filtered.source !== all || this.filtered.key !== key) {
+			this.tagsSeen.clear();
+			this.filtered = { source: all, key, graph: filterGraph(all, filter, { tagsOf: this.readTags }) };
+		}
+		if (focus !== null && all.nodes.has(focus) && !this.filtered.graph.nodes.has(focus)) {
+			return filterGraph(all, filter, { tagsOf: this.readTags, keep: focus });
+		}
+		return this.filtered.graph;
+	}
+
+	/** Redraws when a tag filter is on and a note it looked at now has different tags. */
+	private tagsMayHaveChanged(path: string): void {
+		if (parseTags(this.state.filter.tags).length === 0) return;
+		const before = this.tagsSeen.get(path);
+		if (before === undefined || before === this.plugin.graph.tagsOf(path).join("\u0000")) return;
+		this.filtered = null;
+		if (this.filterTimer !== null) window.clearTimeout(this.filterTimer);
+		this.filterTimer = window.setTimeout(() => {
+			this.filterTimer = null;
+			this.render();
+		}, 150);
 	}
 
 	/** Puts the cursor in the search box (the "Find a note in the tree" command, "/" and Ctrl/Cmd+F). */
@@ -349,6 +458,24 @@ export class TreeView extends ItemView {
 		if (this.downInput) this.downInput.value = String(this.state.down);
 		const levelsVisible = this.state.scope === "focus";
 		this.upInput?.parentElement?.parentElement?.toggleClass("is-hidden", !levelsVisible);
+
+		const f = this.state.filter;
+		const filtering = isFilterActive(f);
+		const filterBtn = this.buttons.get("filter");
+		if (filterBtn) {
+			// Highlighted while a filter is on, so a closed panel cannot hide that notes are missing.
+			filterBtn.toggleClass("is-active", filtering);
+			filterBtn.setAttribute("aria-expanded", String(this.filterOpen));
+			const label = filtering ? "Filters (on): some notes are not drawn" : "Filter which notes are drawn";
+			filterBtn.setAttribute("aria-label", label);
+			filterBtn.setAttribute("title", label);
+		}
+		this.filterEl?.toggleClass("is-hidden", !this.filterOpen);
+		// Only when different: writing the same text back would move the cursor while typing.
+		if (this.folderInput && this.folderInput.value !== f.folders) this.folderInput.value = f.folders;
+		if (this.tagInput && this.tagInput.value !== f.tags) this.tagInput.value = f.tags;
+		if (this.attachmentsCheck) this.attachmentsCheck.checked = f.hideAttachments;
+		if (this.unlinkedCheck) this.unlinkedCheck.checked = f.hideUnlinked;
 	}
 
 	render(): void {
@@ -370,8 +497,11 @@ export class TreeView extends ItemView {
 	}
 
 	private draw(body: HTMLElement): void {
-		const g = this.plugin.graph.graph;
+		const all = this.plugin.graph.graph;
 		const s = this.plugin.settings;
+		const filtering = isFilterActive(this.state.filter);
+		const g = this.visibleGraph(all, this.state.scope === "focus" ? this.state.focus : null);
+		this.filterStatusEl?.setText(filtering ? filterSummary(g.nodes.size, all.nodes.size) : "No filter: every linked note is drawn");
 		const hint = `Add a "${firstProperty(s.parentProperties, "parent")}" or "${firstProperty(s.childProperties, "child")}" property holding a link to another note.`;
 		let sub: Subgraph;
 		if (this.state.scope === "focus") {
@@ -393,6 +523,12 @@ export class TreeView extends ItemView {
 			sub = neighborhood(g, focus, this.state.up, this.state.down);
 		} else {
 			sub = forest(g);
+			if (sub.ids.length === 0 && filtering && all.nodes.size > 0) {
+				const count = all.nodes.size;
+				const el = this.message(body, "No notes pass the filters.", `${count} linked ${count === 1 ? "note is" : "notes are"} left out.`);
+				el.createEl("button", { text: "Clear filters" }).addEventListener("click", () => this.setFilter({ ...NO_FILTER }));
+				return;
+			}
 			if (sub.ids.length === 0) {
 				this.message(body, "No notes have parent or child properties yet.", hint);
 				return;

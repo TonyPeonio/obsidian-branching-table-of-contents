@@ -33,6 +33,8 @@ rubric grading with verbatim evidence). All at
   nested list), or to the **whole vault** as a forest of every root.
 - **Find a note.** A search box over the tree highlights the notes whose name matches, dims the
   rest and pans to each match; Enter and Shift+Enter step through them.
+- **Filters.** Draw only the notes in certain folders or with certain tags, leave out attachments,
+  and each tree view remembers its own choice.
 - **Breadcrumbs.** `Root › Branch › Note` at the top of every note that has a parent. Notes with
   several parents get a `+N` chip listing the others.
 - **Inline trees.** A ` ```branching-toc ``` ` code block renders a subtree inside any note.
@@ -93,6 +95,24 @@ Ctrl/Cmd+F while the view has focus, or run **Find a note in the tree**, to jump
 a name matches nothing in the family tree on screen but does match notes elsewhere in the vault,
 the box says so and Enter moves the tree to the first of them. The search stays on its match when
 the tree is redrawn.
+
+**Filters.** The funnel button next to the search box opens the filters for this view; it stays
+highlighted while a filter is on, so a closed panel cannot hide that notes are left out.
+
+| Filter | What is drawn |
+|---|---|
+| Folders | Only notes inside one of the listed folders (comma-separated, subfolders included; `/` is the top of the vault) |
+| Tags | Only notes with one of the listed tags, in the frontmatter or the body; `#course` also matches `#course/physics` |
+| Hide attachments | Linked files that are not notes (PDFs, images, canvases) are left out |
+| Hide notes left on their own | Notes whose parents and children were all filtered out are left out too |
+
+Folders and tags combine (a note must pass both). A filtered-out note takes its links with it, so
+the notes below it start trees of their own; a link to a note that does not exist yet is drawn
+when a note that is drawn makes it. The note a family tree is centred on is always drawn. Filters
+only change what this view draws: breadcrumbs, code blocks and your notes are untouched. They are
+saved with the workspace, per view, so two tree views can show different parts of the vault. The
+search box looks through what the filter lets through and counts the matches it left out as
+"not drawn".
 
 **Keyboard.** The drawn tree is one Tab stop: arrow keys move to the nearest note in that
 direction, Enter (or Space) opens it, Ctrl/Cmd+Enter opens it in a new tab, Home goes back to the

@@ -155,6 +155,70 @@
 	color: var(--text-warning);
 }
 
+/* ---- Filters ---- */
+
+.btoc-filter {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 6px 8px;
+	border-bottom: 1px solid var(--background-modifier-border);
+	background: var(--background-secondary);
+	font-size: var(--font-ui-small);
+	flex: none;
+}
+
+.btoc-filter.is-hidden {
+	display: none;
+}
+
+.btoc-filter-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.btoc-filter-label {
+	flex: none;
+	width: 52px;
+	color: var(--text-muted);
+}
+
+.btoc-filter-row input[type="text"] {
+	flex: 1;
+	min-width: 0;
+	height: 24px;
+	padding: 0 6px;
+	font-size: var(--font-ui-small);
+}
+
+.btoc-filter-checks,
+.btoc-filter-foot {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px 12px;
+}
+
+.btoc-filter-check {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	cursor: pointer;
+}
+
+.btoc-filter-status {
+	flex: 1;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.btoc-filter-foot button {
+	height: 24px;
+	padding: 0 8px;
+	font-size: var(--font-ui-smaller);
+}
+
 .btoc-body {
 	flex: 1;
 	min-height: 0;

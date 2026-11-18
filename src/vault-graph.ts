@@ -1,4 +1,4 @@
-import { Events, TFile, type App, type CachedMetadata, type Plugin, type TAbstractFile } from "obsidian";
+import { Events, TFile, getAllTags, type App, type CachedMetadata, type Plugin, type TAbstractFile } from "obsidian";
 import { emptyGraph, type Graph } from "./graph";
 import { GraphIndex, MISSING_PREFIX, contribution, type Contribution, type ContributionOptions, type NoteInfo } from "./graph-index";
 import { propertyLinks, propertyNumber } from "./links";
@@ -196,6 +196,13 @@ export class VaultGraph extends Events {
 	fileOf(id: string): TFile | null {
 		if (this.isMissing(id)) return null;
 		return this.app.vault.getFileByPath(id);
+	}
+
+	/** A note's tags (frontmatter and body, each with its "#"), for the tree view's tag filter. */
+	tagsOf(id: string): string[] {
+		const file = this.fileOf(id);
+		const cache = file ? this.app.metadataCache.getFileCache(file) : null;
+		return cache ? (getAllTags(cache) ?? []) : [];
 	}
 
 	/** Text to put inside `[[...]]` when linking to a node from `sourcePath`. */
