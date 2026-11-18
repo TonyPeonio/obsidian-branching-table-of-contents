@@ -39,6 +39,8 @@ interface Harness {
 	setGraph(g: Graph): void;
 	/** Changes a note's tags and fires the metadata cache's "changed" event for it. */
 	setTags(path: string, tags: string[]): void;
+	/** Makes another note the active one and fires the workspace's "file-open" event. */
+	openFile(path: string): void;
 }
 
 const TAGS: Record<string, string[]> = {
@@ -52,6 +54,8 @@ async function openView(overrides: Partial<Settings> = {}, active: string | null
 	const settings: Settings = { ...DEFAULT_SETTINGS, ...overrides };
 	const listeners: (() => void)[] = [];
 	const metaListeners: ((file: { path: string }) => void)[] = [];
+	const fileOpenListeners: ((file: { path: string } | null) => void)[] = [];
+	let current = active;
 	const tags: Record<string, string[]> = { ...TAGS };
 	const open = vi.fn();
 	const graph = {
@@ -71,8 +75,11 @@ async function openView(overrides: Partial<Settings> = {}, active: string | null
 			},
 		},
 		workspace: {
-			getActiveFile: () => (active ? { path: active } : null),
-			on: () => ({}),
+			getActiveFile: () => (current ? { path: current } : null),
+			on: (name: string, cb: (file: { path: string } | null) => void) => {
+				if (name === "file-open") fileOpenListeners.push(cb);
+				return {};
+			},
 			requestSaveLayout: () => undefined,
 		},
 	};
@@ -110,8 +117,25 @@ async function openView(overrides: Partial<Settings> = {}, active: string | null
 			tags[path] = next;
 			for (const cb of metaListeners) cb({ path });
 		},
+		openFile: (path) => {
+			current = path;
+			for (const cb of fileOpenListeners) cb({ path });
+		},
 	};
 }
+
+/** Gives the view's drawing area a size, which jsdom does not lay out by itself. */
+function sizeBody(h: Harness, w = 400, height = 300): HTMLElement {
+	const body = h.el.querySelector<HTMLElement>(".btoc-body") as HTMLElement;
+	Object.defineProperty(body, "clientWidth", { value: w, configurable: true });
+	Object.defineProperty(body, "clientHeight", { value: height, configurable: true });
+	return body;
+}
+
+const viewTransform = (h: Harness) => h.el.querySelector(".btoc-viewport")?.getAttribute("transform") ?? null;
+const marked = (h: Harness) => Array.from(h.el.querySelectorAll(".btoc-node.is-focus")).map((el) => el.getAttribute("data-id"));
+const zoomIn = (h: Harness) =>
+	h.el.querySelector("svg")?.dispatchEvent(new WheelEvent("wheel", { deltaY: -300, clientX: 120, clientY: 90, bubbles: true, cancelable: true }));
 
 function change(input: HTMLInputElement, value: string | boolean): void {
 	if (typeof value === "boolean") input.checked = value;
@@ -378,5 +402,97 @@ describe("tree view filters", () => {
 		change(filterInputs(h).folders, "Lab");
 		const rows = Array.from(h.el.querySelectorAll(".btoc-link")).map((el) => el.textContent);
 		expect(rows).toEqual(["Chemistry", "Kinetics"]);
+	});
+});
+
+describe("tree view keeps its place", () => {
+	it("keeps the pan and zoom when the same picture is redrawn, and fits afresh for a new one", async () => {
+		const h = await openView({ defaultScope: "all" });
+		sizeBody(h);
+		h.setGraph(sampleGraph()); // first drawing with a size: fitted
+		const fitted = viewTransform(h);
+		expect(fitted).not.toBeNull();
+
+		// Untouched, a redraw fits again (a note added to a small tree must not end up off screen).
+		h.setGraph(sampleGraph());
+		expect(viewTransform(h)).toBe(fitted);
+
+		zoomIn(h);
+		const zoomed = viewTransform(h);
+		expect(zoomed).not.toBe(fitted);
+		h.setGraph(sampleGraph()); // a link edit somewhere in the vault
+		expect(viewTransform(h)).toBe(zoomed);
+		h.setGraph(sampleGraph());
+		expect(viewTransform(h)).toBe(zoomed);
+
+		// Wherever a search took the view, a redraw leaves it there.
+		type(searchInput(h), "physics");
+		const searched = viewTransform(h);
+		h.setGraph(sampleGraph());
+		expect(viewTransform(h)).toBe(searched);
+		expect(status(h)).toBe("1 of 1");
+
+		// Another picture (the family tree of a note) starts from its own fit.
+		await h.view.setState({ scope: "focus" }, {} as never);
+		expect(viewTransform(h)).not.toBe(searched);
+	});
+
+	it("marks the note being read in the whole-vault tree and follows it without redrawing", async () => {
+		const h = await openView({ defaultScope: "all" });
+		sizeBody(h);
+		h.setGraph(sampleGraph());
+		expect(marked(h)).toEqual(["Courses/Mechanics.md"]);
+		expect(h.el.querySelector(".btoc-node.is-focus")?.getAttribute("aria-label")).toBe("Mechanics, current note");
+		const svg = h.el.querySelector("svg");
+
+		h.openFile("Lab/Kinetics.md");
+		expect(marked(h)).toEqual(["Lab/Kinetics.md"]);
+		expect(h.el.querySelector("svg")).toBe(svg); // the same drawing: nothing was laid out again
+		expect(h.view.getState().focus).toBe("Lab/Kinetics.md");
+		expect(h.el.querySelector('.btoc-node[data-id="Courses/Mechanics.md"]')?.getAttribute("aria-label")).toBe("Mechanics, level 2");
+
+		// A note with no links has no box: the mark goes away, the drawing stays.
+		h.openFile("Inbox/Loose.md");
+		expect(marked(h)).toEqual([]);
+		expect(h.el.querySelector("svg")).toBe(svg);
+
+		// A later redraw still knows where you are.
+		h.openFile("Courses/Dynamics.md");
+		h.setGraph(sampleGraph());
+		expect(marked(h)).toEqual(["Courses/Dynamics.md"]);
+	});
+
+	it("stays on its note when pinned", async () => {
+		const h = await openView({ defaultScope: "all", followActiveNote: false });
+		expect(marked(h)).toEqual(["Courses/Mechanics.md"]);
+		h.openFile("Lab/Kinetics.md");
+		expect(marked(h)).toEqual(["Courses/Mechanics.md"]);
+	});
+
+	it("still redraws the family tree around each note that is opened", async () => {
+		const h = await openView();
+		expect(marked(h)).toEqual(["Courses/Mechanics.md"]);
+		const svg = h.el.querySelector("svg");
+		h.openFile("Lab/Kinetics.md");
+		expect(marked(h)).toEqual(["Lab/Kinetics.md"]);
+		expect(h.el.querySelector("svg")).not.toBe(svg);
+		expect(drawnIds(h).sort()).toEqual(["Lab/Chemistry.md", "Lab/Kinetics.md"]);
+	});
+
+	it("marks the note being read in the whole-vault outline and keeps the scroll position on a redraw", async () => {
+		const h = await openView({ defaultScope: "all", defaultMode: "outline" });
+		const current = () => Array.from(h.el.querySelectorAll(".btoc-row.is-focus .btoc-link")).map((el) => el.textContent);
+		expect(current()).toEqual(["Mechanics"]);
+		const body = sizeBody(h);
+		body.scrollTop = 120;
+		h.setGraph(sampleGraph());
+		expect(body.scrollTop).toBe(120);
+		h.openFile("Lab/Kinetics.md");
+		expect(current()).toEqual(["Kinetics"]);
+		expect(body.scrollTop).toBe(120);
+
+		// Switching to the family tree is another picture: it starts at the top.
+		await h.view.setState({ scope: "focus" }, {} as never);
+		expect(body.scrollTop).toBe(0);
 	});
 });

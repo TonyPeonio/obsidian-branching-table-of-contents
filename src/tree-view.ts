@@ -8,6 +8,7 @@ import type BtocPlugin from "./main";
 import { LARGE_OUTLINE, countItems, renderOutline, type OutlineHandle } from "./render-outline";
 import { shouldAskForFeedback } from "./report";
 import { TreeCanvas } from "./render-tree";
+import type { Place } from "./viewport";
 import { findMatches, keepMatch, nameMatches, outlineOrder, outlinePath, queryTerms, readingOrder, searchStatus, stepMatch, type Searchable } from "./search";
 import { clampLevels, firstProperty, type ViewMode, type ViewScope } from "./settings";
 
@@ -60,6 +61,8 @@ export class TreeView extends ItemView {
 	private filtered: { source: Graph; key: string; graph: Graph } | null = null;
 	/** The tags each note had when the tag filter last looked, to notice when a note's tags change. */
 	private tagsSeen = new Map<string, string>();
+	/** What the last drawing showed (see {@link pictureKey}); a redraw of the same picture keeps its place. */
+	private lastPicture = "";
 	private readTags = (id: string): string[] => {
 		const tags = this.plugin.graph.tagsOf(id);
 		this.tagsSeen.set(id, tags.join("\u0000"));
@@ -174,8 +177,23 @@ export class TreeView extends ItemView {
 	private followActive(path: string | null): void {
 		if (!path || this.state.pinned || path === this.state.focus) return;
 		this.state.focus = path;
-		this.render();
+		// The whole-vault tree is the same whichever note is being read: move the "you are here"
+		// mark and pan to it, instead of laying the whole vault out again on every note switch.
+		if (this.state.scope === "all" && this.state.mode === "tree" && this.canvas) this.canvas.setHere(path);
+		else this.render();
 		this.app.workspace.requestSaveLayout();
+	}
+
+	/**
+	 * Names the picture being drawn. While it stays the same (a link was edited somewhere, the
+	 * tree style changed, a tag came or went), a redraw keeps the pan, zoom and scroll position;
+	 * when it changes (another note, scope, mode, number of levels, direction or filter) the new
+	 * tree is fitted afresh.
+	 */
+	private pictureKey(): string {
+		const st = this.state;
+		const centre = st.scope === "focus" ? [st.focus, st.up, st.down] : [];
+		return JSON.stringify([st.mode, st.scope, centre, this.plugin.settings.orientation, st.filter]);
 	}
 
 	/** Counts tree-view opens for the one-time feedback prompt, and shows it when it is due. */
@@ -402,9 +420,9 @@ export class TreeView extends ItemView {
 		this.outlineHandle?.setHighlight(ids);
 		if (active !== null) {
 			if (this.canvas && reveal) this.canvas.reveal(active);
-			// An outline row has to be opened to be marked, so the outline always shows its match.
+			// An outline row has to be opened to be marked; it is only scrolled to when asked.
 			const path = this.outlineHandle ? outlinePath(this.outlineItems, active) : null;
-			if (path) this.outlineHandle?.reveal(path);
+			if (path) this.outlineHandle?.reveal(path, reveal);
 		}
 
 		this.elsewhere = [];
@@ -482,6 +500,11 @@ export class TreeView extends ItemView {
 		const body = this.bodyEl;
 		if (!body) return;
 		this.syncToolbar();
+		const picture = this.pictureKey();
+		const same = picture === this.lastPicture;
+		this.lastPicture = picture;
+		const place = same && this.canvas ? this.canvas.place() : null;
+		const scroll = same ? body.scrollTop : 0;
 		if (this.canvas) {
 			this.removeChild(this.canvas);
 			this.canvas = null;
@@ -491,12 +514,13 @@ export class TreeView extends ItemView {
 		this.drawn = [];
 		body.empty();
 		body.toggleClass("is-outline", this.state.mode === "outline");
-		this.draw(body);
+		this.draw(body, place);
+		if (this.state.mode === "outline") body.scrollTop = scroll;
 		// The search survives a redraw: same query, same match, and the picture is not moved.
 		this.updateSearch(false);
 	}
 
-	private draw(body: HTMLElement): void {
+	private draw(body: HTMLElement, place: Place | null): void {
 		const all = this.plugin.graph.graph;
 		const s = this.plugin.settings;
 		const filtering = isFilterActive(this.state.filter);
@@ -539,7 +563,8 @@ export class TreeView extends ItemView {
 			const label = sub.focus ? `Family tree of ${this.plugin.graph.graph.nodes.get(sub.focus)?.name ?? sub.focus}` : "All trees in the vault";
 			if (this.state.mode === "tree") {
 				const lay = layout(g, sub, { orientation: s.orientation, style: s.treeStyle });
-				this.canvas = new TreeCanvas(body, lay, this.actions, sub.focus);
+				// In the whole vault no note is the centre, but the one being read is still marked.
+				this.canvas = new TreeCanvas(body, lay, this.actions, sub.focus, { here: this.state.focus, restore: place });
 				this.addChild(this.canvas);
 				this.drawn = readingOrder(lay.nodes, s.orientation === "left-right");
 			} else {
@@ -548,7 +573,7 @@ export class TreeView extends ItemView {
 				this.outlineItems = items;
 				this.drawn = outlineOrder(items).map((id) => ({ id, name: nameOf(g, id) }));
 				this.outlineHandle = renderOutline(body, g, items, this.actions, {
-					focus: sub.focus,
+					focus: sub.focus ?? this.state.focus,
 					collapsed: this.collapsed,
 					expanded: this.expanded,
 					collapseBelowLevel: large ? 2 : undefined,

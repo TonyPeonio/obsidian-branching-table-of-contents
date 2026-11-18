@@ -1,6 +1,7 @@
 import { Component } from "obsidian";
 import type { NodeActions } from "./actions";
 import { neighborInDirection, type Direction, type Layout, type LayoutNode } from "./layout";
+import { centreOn, fitTransform, isInView, placeOf, restorePlace, type Place, type Transform } from "./viewport";
 
 const MIN_SCALE = 0.15;
 const MAX_SCALE = 3;
@@ -9,6 +10,16 @@ const DRAG_THRESHOLD = 4;
 export const LAZY_NODES = 800;
 /** Revealing a note zooms in at least this far, so its name can be read. */
 const READABLE_SCALE = 0.6;
+
+export interface CanvasOptions {
+	/**
+	 * The note being read, for a tree that is not centred on one (the whole vault): it is marked
+	 * like the focus, takes the Tab stop, and the tree opens on it when it is too big to fit.
+	 */
+	here?: string | null;
+	/** Where the tree this one replaces was sitting (see {@link TreeCanvas.place}); the new one opens there instead of fitting. */
+	restore?: Place | null;
+}
 
 /**
  * Draws a {@link Layout} as an SVG with pan (drag) and zoom (wheel), and wires node
@@ -34,14 +45,28 @@ export class TreeCanvas extends Component {
 	/** Notes a search found (null when no search is on) and the one it is on. */
 	private matches: ReadonlySet<string> | null = null;
 	private activeMatch: string | null = null;
+	private here: string | null;
+	private restore: Place | null;
+	/** True once the tree has been given its opening position (the pane may have no size at first). */
+	private placed = false;
+	/** True once the view was panned or zoomed away from its opening position (by hand, keyboard or a search). */
+	private moved = false;
 
 	constructor(
 		private container: HTMLElement,
 		private lay: Layout,
 		private actions: NodeActions,
 		private focus: string | null,
+		opts: CanvasOptions = {},
 	) {
 		super();
+		this.here = focus === null ? (opts.here ?? null) : null;
+		this.restore = opts.restore ?? null;
+	}
+
+	/** The note marked as the current one: the focus of a family tree, or the note being read in a whole-vault tree. */
+	private get marked(): string | null {
+		return this.focus ?? this.here;
 	}
 
 	onload(): void {
@@ -70,7 +95,7 @@ export class TreeCanvas extends Component {
 		if (irregular.length) edges.createSvg("path", { cls: ["btoc-edge", "is-irregular"] }).setAttribute("d", irregular.join(" "));
 		this.nodesEl = nodes;
 		for (const n of this.lay.nodes) this.byId.set(n.id, n);
-		this.current = this.lay.nodes.some((n) => n.id === this.focus) ? this.focus : (this.lay.nodes[0]?.id ?? null);
+		this.current = this.marked !== null && this.byId.has(this.marked) ? this.marked : (this.lay.nodes[0]?.id ?? null);
 		if (this.lay.nodes.length > LAZY_NODES) {
 			this.undrawn = this.lay.nodes.filter((n) => n.id !== this.current);
 			const first = this.lay.nodes.find((n) => n.id === this.current);
@@ -91,17 +116,13 @@ export class TreeCanvas extends Component {
 		});
 
 		if (typeof ResizeObserver !== "undefined") {
-			let first = true;
 			this.observer = new ResizeObserver(() => {
-				// Fit once the container has a size; afterwards keep the user's pan/zoom.
-				if (first && this.container.clientWidth > 0) {
-					first = false;
-					this.fit();
-				}
+				// Place the tree once the container has a size; afterwards keep the user's pan/zoom.
+				if (!this.placed) this.home();
 			});
 			this.observer.observe(this.container);
 		}
-		this.fit();
+		this.home();
 	}
 
 	onunload(): void {
@@ -118,7 +139,7 @@ export class TreeCanvas extends Component {
 
 	private drawNode(parent: SVGGElement, n: LayoutNode): void {
 		const g = parent.createSvg("g", { cls: "btoc-node" });
-		if (n.id === this.focus) g.addClass("is-focus");
+		if (n.id === this.marked) g.addClass("is-focus");
 		else if (n.layer < 0) g.addClass("is-ancestor");
 		else g.addClass("is-descendant");
 		if (n.missing) g.addClass("is-missing");
@@ -127,8 +148,8 @@ export class TreeCanvas extends Component {
 		g.setAttribute("transform", `translate(${r(n.x - n.w / 2)}, ${r(n.y - n.h / 2)})`);
 		g.setAttribute("tabindex", n.id === this.current ? "0" : "-1");
 		g.setAttribute("role", "link");
-		g.setAttribute("aria-label", nodeLabel(n, this.focus));
-		if (n.id === this.focus) g.setAttribute("aria-current", "page");
+		g.setAttribute("aria-label", nodeLabel(n, this.focus, this.here));
+		if (n.id === this.marked) g.setAttribute("aria-current", "page");
 		g.dataset.id = n.id;
 		this.nodeEls.set(n.id, g);
 
@@ -188,9 +209,9 @@ export class TreeCanvas extends Component {
 			evt.preventDefault();
 			const box = g.getBoundingClientRect();
 			this.actions.menu(n.id, new MouseEvent("contextmenu", { clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 }));
-		} else if (evt.key === "Home" && this.focus && this.nodeEls.has(this.focus)) {
+		} else if (evt.key === "Home" && this.marked !== null && this.byId.has(this.marked)) {
 			evt.preventDefault();
-			this.focusNode(this.focus);
+			this.focusNode(this.marked);
 		}
 	}
 
@@ -209,10 +230,7 @@ export class TreeCanvas extends Component {
 		const cy = this.container.clientHeight / 2;
 		const next = Math.max(MIN_SCALE, Math.min(MAX_SCALE, this.scale * factor));
 		const k = next / this.scale;
-		this.tx = cx - (cx - this.tx) * k;
-		this.ty = cy - (cy - this.ty) * k;
-		this.scale = next;
-		this.apply();
+		this.setTransform({ scale: next, tx: cx - (cx - this.tx) * k, ty: cy - (cy - this.ty) * k });
 	}
 
 	private setCurrent(id: string): void {
@@ -256,19 +274,83 @@ export class TreeCanvas extends Component {
 		if (!n) return false;
 		this.ensureDrawn(id);
 		this.setCurrent(id);
-		if (this.scale < READABLE_SCALE) {
-			const w = this.container.clientWidth;
-			const h = this.container.clientHeight;
-			if (w > 0 && h > 0) {
-				this.scale = READABLE_SCALE;
-				this.tx = w / 2 - n.x * this.scale;
-				this.ty = h / 2 - n.y * this.scale;
-				this.apply();
-				return true;
-			}
-		}
-		this.scrollIntoView(id);
+		const w = this.container.clientWidth;
+		const h = this.container.clientHeight;
+		if (this.scale < READABLE_SCALE && w > 0 && h > 0) this.setTransform(centreOn(n, READABLE_SCALE, w, h));
+		else this.scrollIntoView(id);
 		return true;
+	}
+
+	/**
+	 * Moves the "you are here" mark of a whole-vault tree to another note (null removes it) and
+	 * pans to it when it is off screen, without redrawing or changing the zoom. Does nothing in a
+	 * family tree, which is redrawn around its note instead.
+	 */
+	setHere(id: string | null): void {
+		if (this.focus !== null || id === this.here) return;
+		const old = this.here;
+		this.here = id;
+		for (const changed of [old, id]) {
+			const n = changed === null ? undefined : this.byId.get(changed);
+			if (!n) continue;
+			if (changed === id) this.ensureDrawn(n.id);
+			const el = this.nodeEls.get(n.id);
+			if (!el) continue;
+			const on = changed === id;
+			el.toggleClass("is-focus", on);
+			el.toggleClass("is-descendant", !on);
+			if (on) el.setAttribute("aria-current", "page");
+			else el.removeAttribute("aria-current");
+			el.setAttribute("aria-label", nodeLabel(n, this.focus, this.here));
+		}
+		if (id !== null && this.byId.has(id)) {
+			// Only move the Tab stop while the keyboard is elsewhere, not from under someone using it.
+			if (!this.svg?.contains(this.svg.ownerDocument.activeElement)) this.setCurrent(id);
+			this.scrollIntoView(id);
+		}
+	}
+
+	/**
+	 * What a later canvas needs to open where this one is now. Null while the tree is still at its
+	 * opening position (or the pane has no size): a redraw should then fit the new tree afresh, so
+	 * that a note just added to a small family tree is not left outside the pane.
+	 */
+	place(): Place | null {
+		if (!this.moved) return null;
+		return placeOf(this.lay.nodes, this.transform, this.container.clientWidth, this.container.clientHeight);
+	}
+
+	private get transform(): Transform {
+		return { scale: this.scale, tx: this.tx, ty: this.ty };
+	}
+
+	private setTransform(t: Transform, moved = true): void {
+		this.scale = t.scale;
+		this.tx = t.tx;
+		this.ty = t.ty;
+		this.moved = moved;
+		this.apply();
+	}
+
+	/**
+	 * The opening position. A tree that replaces another (a redraw) goes back to where that one
+	 * was. Otherwise the tree is fitted to the pane; when it is too big for that to be readable,
+	 * it opens on the current note (or its first note) at a size that can be read.
+	 */
+	private home(): void {
+		const w = this.container.clientWidth;
+		const h = this.container.clientHeight;
+		if (!this.svg || w <= 0 || h <= 0 || this.lay.width <= 0 || this.lay.height <= 0) return;
+		this.placed = true;
+		const anchor = this.restore ? this.byId.get(this.restore.anchor) : undefined;
+		if (this.restore && anchor) {
+			this.setTransform(restorePlace(anchor, this.restore));
+			return;
+		}
+		const fit = fitTransform(this.lay.width, this.lay.height, w, h, MIN_SCALE, 1.25);
+		const start = (this.marked !== null ? this.byId.get(this.marked) : undefined) ?? this.lay.nodes[0];
+		if (fit.clamped && start) this.setTransform(centreOn(start, READABLE_SCALE, w, h), false);
+		else this.setTransform(fit, false);
 	}
 
 	private scrollIntoView(id: string): void {
@@ -276,15 +358,8 @@ export class TreeCanvas extends Component {
 		const w = this.container.clientWidth;
 		const h = this.container.clientHeight;
 		if (!n || w <= 0 || h <= 0) return;
-		const left = this.tx + (n.x - n.w / 2) * this.scale;
-		const right = this.tx + (n.x + n.w / 2) * this.scale;
-		const top = this.ty + (n.y - n.h / 2) * this.scale;
-		const bottom = this.ty + (n.y + n.h / 2) * this.scale;
-		const margin = 16;
-		if (left >= margin && right <= w - margin && top >= margin && bottom <= h - margin) return;
-		this.tx = w / 2 - n.x * this.scale;
-		this.ty = h / 2 - n.y * this.scale;
-		this.apply();
+		if (isInView(n, this.transform, w, h, 16)) return;
+		this.setTransform(centreOn(n, this.scale, w, h));
 	}
 
 	/** Like registerDomEvent, but for SVG elements (which Obsidian's typing does not accept). */
@@ -326,11 +401,8 @@ export class TreeCanvas extends Component {
 		const w = this.container.clientWidth;
 		const h = this.container.clientHeight;
 		if (w <= 0 || h <= 0 || this.lay.width <= 0 || this.lay.height <= 0) return;
-		const scale = Math.min(w / this.lay.width, h / this.lay.height, 1.25);
-		this.scale = Math.max(MIN_SCALE, scale);
-		this.tx = (w - this.lay.width * this.scale) / 2;
-		this.ty = (h - this.lay.height * this.scale) / 2;
-		this.apply();
+		this.placed = true;
+		this.setTransform(fitTransform(this.lay.width, this.lay.height, w, h, MIN_SCALE, 1.25), false);
 	}
 
 	private apply(): void {
@@ -378,10 +450,7 @@ export class TreeCanvas extends Component {
 		const factor = Math.exp(-evt.deltaY * (evt.deltaMode === 1 ? 0.05 : 0.0015));
 		const next = Math.max(MIN_SCALE, Math.min(MAX_SCALE, this.scale * factor));
 		const k = next / this.scale;
-		this.tx = cx - (cx - this.tx) * k;
-		this.ty = cy - (cy - this.ty) * k;
-		this.scale = next;
-		this.apply();
+		this.setTransform({ scale: next, tx: cx - (cx - this.tx) * k, ty: cy - (cy - this.ty) * k });
 	}
 
 	private onPointerDown(evt: PointerEvent): void {
@@ -400,9 +469,7 @@ export class TreeCanvas extends Component {
 		if (!d.moved) this.svg?.setPointerCapture(evt.pointerId);
 		d.moved = true;
 		this.svg?.addClass("is-panning");
-		this.tx = d.tx + dx;
-		this.ty = d.ty + dy;
-		this.apply();
+		this.setTransform({ scale: this.scale, tx: d.tx + dx, ty: d.ty + dy });
 	}
 
 	private onPointerUp(evt: PointerEvent): void {
@@ -420,9 +487,9 @@ export class TreeCanvas extends Component {
 }
 
 /** What a screen reader announces for a node: its name and where it sits relative to the focus. */
-export function nodeLabel(n: LayoutNode, focus: string | null): string {
+export function nodeLabel(n: LayoutNode, focus: string | null, here: string | null = null): string {
 	const parts = [n.name];
-	if (n.id === focus) parts.push("current note");
+	if (n.id === focus || (focus === null && n.id === here)) parts.push("current note");
 	else if (focus !== null && n.layer < 0) parts.push(n.layer === -1 ? "parent" : `ancestor, ${-n.layer} levels up`);
 	else if (focus !== null && n.layer > 0) parts.push(n.layer === 1 ? "child" : `descendant, ${n.layer} levels down`);
 	else if (focus === null) parts.push(`level ${n.layer + 1}`);

@@ -48,7 +48,9 @@ rubric grading with verbatim evidence). All at
   one; the outline is a proper ARIA tree (Right/Left expand and collapse). Every toolbar button
   has a label and a pressed state.
 - **Big vaults.** Editing a note only re-reads that note's links, and a whole vault of 20,000
-  linked notes lays out in about a tenth of a second (numbers below).
+  linked notes lays out in about a tenth of a second (numbers below). The whole-vault tree marks
+  the note you are reading, pans to it as you move between notes, and stays where you left it
+  when something is redrawn.
 - **Report a problem** in one click, with a report you read and edit before anything leaves
   your machine (see [Privacy](#privacy-and-reporting-problems)).
 - Free and open source, MIT licensed. No accounts, no telemetry, works on mobile.
@@ -84,6 +86,18 @@ open; use the pin button in its toolbar to stay put.
 Toolbar, left to right: drawn tree / outline · phylogenetic tree on/off · current note / whole
 vault · levels up · levels down · pin · fit to view. Double-click empty canvas to fit. The
 phylogenetic button is the same switch as *Settings → Tree style*.
+
+**Whole vault.** The whole-vault tree marks the note you are reading the same way a family tree
+marks its centre, and when you open another note it moves the mark and pans to that note if it is
+off screen (without changing the zoom, and not at all while the view is pinned); nothing is laid
+out again. A tree too big to fit the pane at a readable size opens on the note you are reading
+(or on its first note) instead of on an unreadable middle; *Fit to view* still shows as much as
+the smallest zoom allows. Once you have panned or zoomed, the tree stays where you put it when it
+is redrawn because a link changed somewhere, the tree style was switched or a tag filter caught a
+change; the outline keeps its scroll position the same way. Changing what is drawn (another note
+in the family tree, the scope, the levels, the direction or a filter) starts from a fresh fit. A
+tree you have not moved is fitted again on a redraw, so a note you just added is not left outside
+the pane.
 
 **Find a note.** The box under the toolbar searches the names of the notes that are drawn, in the
 tree and in the outline. Case and accents are ignored, and several words must all appear, in any
@@ -206,6 +220,11 @@ What changed in 0.3.0 to get there (20,000 notes, 0.2.1 code on the same machine
   notes a note's box is only created when it scrolls into view (2.6 s → 31 ms in jsdom).
 - Outlines with more than 1,500 rows start with branches below the second level collapsed, and a
   collapsed branch is only built when opened (5.1 s → 7 ms in jsdom).
+
+After 0.3.0: opening another note while the whole-vault tree is showing used to rebuild the forest,
+lay the whole vault out again and redraw it (the layout alone is the *Whole-vault layout* column
+above, on every note switch), and threw away the pan and zoom. It now moves a mark and, if
+needed, pans. A redraw after a link edit keeps the pan and zoom as well.
 
 The focused family tree (the default view) only draws a few dozen notes, so it stays instant
 whatever the vault size. To try a big vault in Obsidian, generate one with

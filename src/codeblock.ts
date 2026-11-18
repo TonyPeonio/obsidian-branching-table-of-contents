@@ -96,6 +96,8 @@ class TocBlock extends MarkdownRenderChild {
 	}
 
 	private render(): void {
+		// A tree someone has panned or zoomed stays where it is when a link edit redraws it.
+		const place = this.canvas?.place() ?? null;
 		if (this.canvas) {
 			this.removeChild(this.canvas);
 			this.canvas = null;
@@ -123,7 +125,7 @@ class TocBlock extends MarkdownRenderChild {
 				const host = el.createDiv({ cls: "btoc-block-tree" });
 				host.setCssProps({ height: `${this.opts.height}px` });
 				const lay = layout(g, sub, { orientation: this.opts.orientation ?? this.plugin.settings.orientation, style: this.opts.style ?? this.plugin.settings.treeStyle });
-				this.canvas = new TreeCanvas(host, lay, this.actions, root);
+				this.canvas = new TreeCanvas(host, lay, this.actions, root, { restore: place });
 				this.addChild(this.canvas);
 			} else {
 				const label = `Table of contents of ${g.nodes.get(root)?.name ?? root}`;

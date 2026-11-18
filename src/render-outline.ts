@@ -39,10 +39,10 @@ export interface OutlineHandle {
 	setHighlight(ids: ReadonlySet<string> | null): void;
 	/**
 	 * Opens the branches along `path` (note ids from a top row down, see `outlinePath`), marks the
-	 * last row as the match the search is on, makes it the Tab stop and scrolls it into view.
-	 * Returns false when the rows are not there.
+	 * last row as the match the search is on, makes it the Tab stop and, unless `scroll` is
+	 * false, scrolls it into view. Returns false when the rows are not there.
 	 */
-	reveal(path: readonly string[]): boolean;
+	reveal(path: readonly string[], scroll?: boolean): boolean;
 }
 
 interface Highlight {
@@ -88,7 +88,7 @@ export function renderOutline(
 				if (ids.has(el.dataset.id ?? "")) rowOf(el)?.addClass("is-match");
 			}
 		},
-		reveal: (path) => {
+		reveal: (path, scroll = true) => {
 			let group: HTMLElement = root;
 			let item: ToggleableItem | null = null;
 			for (let i = 0; i < path.length; i++) {
@@ -107,7 +107,7 @@ export function renderOutline(
 			row.addClass("is-active-match");
 			setRoving(root, item);
 			// Not there in jsdom, which the tests run in.
-			if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
+			if (scroll && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
 			return true;
 		},
 	};
