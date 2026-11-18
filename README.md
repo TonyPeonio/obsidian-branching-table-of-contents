@@ -31,6 +31,8 @@ rubric grading with verbatim evidence). All at
   above, descendants below. Pan with the mouse, zoom with the wheel, click a node to open it,
   Ctrl-click for a new tab, right-click for a menu. Switch to an **outline** (collapsible
   nested list), or to the **whole vault** as a forest of every root.
+- **Find a note.** A search box over the tree highlights the notes whose name matches, dims the
+  rest and pans to each match; Enter and Shift+Enter step through them.
 - **Breadcrumbs.** `Root › Branch › Note` at the top of every note that has a parent. Notes with
   several parents get a `+N` chip listing the others.
 - **Inline trees.** A ` ```branching-toc ``` ` code block renders a subtree inside any note.
@@ -81,6 +83,17 @@ Toolbar, left to right: drawn tree / outline · phylogenetic tree on/off · curr
 vault · levels up · levels down · pin · fit to view. Double-click empty canvas to fit. The
 phylogenetic button is the same switch as *Settings → Tree style*.
 
+**Find a note.** The box under the toolbar searches the names of the notes that are drawn, in the
+tree and in the outline. Case and accents are ignored, and several words must all appear, in any
+order (`mech quant` finds *Quantum Mechanics*). Matches are outlined and everything else is
+dimmed; the view pans to the match the search is on (zooming in if the tree is too small to read),
+and in the outline the branch that holds it is opened. Enter goes to the next match, Shift+Enter
+to the previous one, Ctrl/Cmd+Enter opens the match, Escape clears the search. Press `/` or
+Ctrl/Cmd+F while the view has focus, or run **Find a note in the tree**, to jump to the box. When
+a name matches nothing in the family tree on screen but does match notes elsewhere in the vault,
+the box says so and Enter moves the tree to the first of them. The search stays on its match when
+the tree is redrawn.
+
 **Keyboard.** The drawn tree is one Tab stop: arrow keys move to the nearest note in that
 direction, Enter (or Space) opens it, Ctrl/Cmd+Enter opens it in a new tab, Home goes back to the
 current note, the context-menu key or Shift+F10 opens the note menu, and `+` / `-` / `0` zoom in,
@@ -93,6 +106,7 @@ and Home/End jump to the first and last note. Breadcrumbs are links you can Tab 
 |---|---|
 | Open tree view | Opens the sidebar view |
 | Reveal current note in tree | Opens the view centred on the current note |
+| Find a note in the tree | Opens the view with the cursor in its search box |
 | Create child note of current note | Asks for a title, creates the note in the same folder, writes the link |
 | Create parent note of current note | Same, one level up |
 | Generate table of contents note | Pick a root; writes `<Root> - Table of Contents.md` next to it as nested wikilinks |

@@ -33,6 +33,22 @@ export function countItems(items: OutlineItem[]): number {
 	return n;
 }
 
+/** What the view can do to an outline after it is drawn (used by the search box). */
+export interface OutlineHandle {
+	/** Marks every row of the notes a search found and dims the rest; null clears the marks. */
+	setHighlight(ids: ReadonlySet<string> | null): void;
+	/**
+	 * Opens the branches along `path` (note ids from a top row down, see `outlinePath`), marks the
+	 * last row as the match the search is on, makes it the Tab stop and scrolls it into view.
+	 * Returns false when the rows are not there.
+	 */
+	reveal(path: readonly string[]): boolean;
+}
+
+interface Highlight {
+	ids: ReadonlySet<string> | null;
+}
+
 export function outlineKey(parentKey: string, id: string): string {
 	return parentKey ? parentKey + "\u0000" + id : id;
 }
@@ -48,9 +64,10 @@ export function renderOutline(
 	items: OutlineItem[],
 	actions: NodeActions,
 	opts: OutlineOptions,
-): void {
+): OutlineHandle {
 	const root = container.createDiv({ cls: "btoc-outline", attr: { role: "tree", "aria-label": opts.label ?? "Outline" } });
-	renderItems(root, g, items, actions, opts, "", 1);
+	const highlight: Highlight = { ids: null };
+	renderItems(root, g, items, actions, opts, "", 1, highlight);
 	const all = treeItems(root);
 	const start = all.find((el) => el.hasClass("is-focus-item")) ?? all[0];
 	start?.setAttribute("tabindex", "0");
@@ -59,6 +76,62 @@ export function renderOutline(
 		const item = (evt.target as HTMLElement | null)?.closest<HTMLElement>("[role=treeitem]");
 		if (item) setRoving(root, item);
 	});
+	return {
+		setHighlight: (ids) => {
+			highlight.ids = ids;
+			root.toggleClass("is-searching", ids !== null);
+			for (const row of Array.from(root.querySelectorAll<HTMLElement>(".btoc-row.is-match, .btoc-row.is-active-match"))) {
+				row.removeClass("is-match", "is-active-match");
+			}
+			if (!ids) return;
+			for (const el of treeItems(root)) {
+				if (ids.has(el.dataset.id ?? "")) rowOf(el)?.addClass("is-match");
+			}
+		},
+		reveal: (path) => {
+			let group: HTMLElement = root;
+			let item: ToggleableItem | null = null;
+			for (let i = 0; i < path.length; i++) {
+				item = childItem(group, path[i]);
+				if (!item) return false;
+				if (i === path.length - 1) break;
+				// Opening a branch also builds its rows when they were left out so far.
+				if (item.hasClass("is-collapsed")) item.btocSetCollapsed?.(false);
+				const next = childGroup(item);
+				if (!next) return false;
+				group = next;
+			}
+			const row = item ? rowOf(item) : null;
+			if (!item || !row) return false;
+			for (const old of Array.from(root.querySelectorAll<HTMLElement>(".btoc-row.is-active-match"))) old.removeClass("is-active-match");
+			row.addClass("is-active-match");
+			setRoving(root, item);
+			// Not there in jsdom, which the tests run in.
+			if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
+			return true;
+		},
+	};
+}
+
+function rowOf(item: HTMLElement): HTMLElement | null {
+	for (const child of Array.from(item.children)) {
+		if (child.instanceOf(HTMLElement) && child.hasClass("btoc-row")) return child;
+	}
+	return null;
+}
+
+function childGroup(item: HTMLElement): HTMLElement | null {
+	for (const child of Array.from(item.children)) {
+		if (child.instanceOf(HTMLElement) && child.hasClass("btoc-children")) return child;
+	}
+	return null;
+}
+
+function childItem(group: HTMLElement, id: string): ToggleableItem | null {
+	for (const child of Array.from(group.children)) {
+		if (child.instanceOf(HTMLElement) && child.getAttribute("role") === "treeitem" && child.dataset.id === id) return child;
+	}
+	return null;
 }
 
 function renderItems(
@@ -69,6 +142,7 @@ function renderItems(
 	opts: OutlineOptions,
 	parentKey: string,
 	level: number,
+	highlight: Highlight,
 ): void {
 	for (const item of items) {
 		const key = outlineKey(parentKey, item.id);
@@ -83,6 +157,7 @@ function renderItems(
 			el.setAttribute("aria-current", "page");
 		}
 		if (node?.missing) row.addClass("is-missing");
+		if (highlight.ids?.has(item.id)) row.addClass("is-match");
 
 		const hasChildren = item.children.length > 0;
 		const chevron = row.createDiv({ cls: "btoc-chevron", attr: { "aria-hidden": "true" } });
@@ -133,7 +208,7 @@ function renderItems(
 			const build = () => {
 				if (built) return;
 				built = true;
-				renderItems(children, g, item.children, actions, opts, key, level + 1);
+				renderItems(children, g, item.children, actions, opts, key, level + 1, highlight);
 			};
 			const setCollapsed = (collapsed: boolean) => {
 				el.toggleClass("is-collapsed", collapsed);

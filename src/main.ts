@@ -57,6 +57,11 @@ export default class BtocPlugin extends Plugin {
 			},
 		});
 		this.addCommand({
+			id: "find-in-tree",
+			name: "Find a note in the tree",
+			callback: () => void this.activateView().then((view) => view?.focusSearch()),
+		});
+		this.addCommand({
 			id: "create-child-note",
 			name: "Create child note of current note",
 			checkCallback: (checking) => {

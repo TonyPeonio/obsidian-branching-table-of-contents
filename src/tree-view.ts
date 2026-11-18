@@ -1,12 +1,13 @@
 import { ItemView, setIcon, type HoverPopover, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type { NodeActions } from "./actions";
-import { forest, neighborhood, outline, type Subgraph } from "./graph";
+import { compareNodes, forest, nameOf, neighborhood, outline, type OutlineItem, type Subgraph } from "./graph";
 import { layout } from "./layout";
 import { log } from "./log";
 import type BtocPlugin from "./main";
-import { LARGE_OUTLINE, countItems, renderOutline } from "./render-outline";
+import { LARGE_OUTLINE, countItems, renderOutline, type OutlineHandle } from "./render-outline";
 import { shouldAskForFeedback } from "./report";
 import { TreeCanvas } from "./render-tree";
+import { findMatches, keepMatch, nameMatches, outlineOrder, outlinePath, queryTerms, readingOrder, searchStatus, stepMatch, type Searchable } from "./search";
 import { clampLevels, firstProperty, type ViewMode, type ViewScope } from "./settings";
 
 export const VIEW_TYPE = "branching-toc-tree";
@@ -33,6 +34,17 @@ export class TreeView extends ItemView {
 	private buttons = new Map<string, HTMLElement>();
 	private upInput: HTMLInputElement | null = null;
 	private downInput: HTMLInputElement | null = null;
+	private outlineHandle: OutlineHandle | null = null;
+	private outlineItems: OutlineItem[] = [];
+	/** The notes the body shows right now, in reading order: what the search box looks through. */
+	private drawn: Searchable[] = [];
+	private searchInput: HTMLInputElement | null = null;
+	private searchStatusEl: HTMLElement | null = null;
+	private query = "";
+	private matches: string[] = [];
+	private matchIndex = -1;
+	/** Matches in the vault that this tree does not show; only looked for when the tree has none. */
+	private elsewhere: string[] = [];
 
 	private actions: NodeActions = {
 		open: (id, evt) => void this.plugin.openNode(id, evt),
@@ -71,8 +83,20 @@ export class TreeView extends ItemView {
 	onOpen(): Promise<void> {
 		this.contentEl.addClass("btoc-view");
 		this.toolbarEl = this.contentEl.createDiv({ cls: "btoc-toolbar", attr: { role: "group", "aria-label": "Tree view controls" } });
+		this.buildSearchBar(this.contentEl.createDiv({ cls: "btoc-searchbar" }));
 		this.bodyEl = this.contentEl.createDiv({ cls: "btoc-body" });
 		this.buildToolbar(this.toolbarEl);
+		// "/" or Ctrl/Cmd+F anywhere in the view goes to the search box. Only while the view has focus.
+		this.registerDomEvent(this.contentEl, "keydown", (evt) => {
+			// By tag name, not instanceof: the view may live in a pop-out window with its own classes.
+			const tag = (evt.target as Element | null)?.tagName;
+			const typing = tag === "INPUT" || tag === "TEXTAREA";
+			const find = (evt.ctrlKey || evt.metaKey) && !evt.altKey && evt.key.toLowerCase() === "f";
+			if (!find && (typing || evt.key !== "/" || evt.ctrlKey || evt.metaKey || evt.altKey)) return;
+			evt.preventDefault();
+			evt.stopPropagation();
+			this.focusSearch();
+		});
 		this.countOpenAndMaybeAsk();
 
 		this.registerEvent(this.plugin.graph.on("changed", () => this.render()));
@@ -196,6 +220,109 @@ export class TreeView extends ItemView {
 		button(misc, "fit", "maximize", "Fit to view", () => this.canvas?.fit());
 	}
 
+	private buildSearchBar(bar: HTMLElement): void {
+		const box = bar.createDiv({ cls: "btoc-search", attr: { role: "search" } });
+		setIcon(box.createSpan({ cls: "btoc-search-icon", attr: { "aria-hidden": "true" } }), "search");
+		const label = "Find a note in this tree";
+		const input = box.createEl("input", { type: "search", cls: "btoc-search-input", attr: { placeholder: label, "aria-label": label, spellcheck: "false" } });
+		this.searchInput = input;
+		this.searchStatusEl = bar.createSpan({ cls: "btoc-search-status", attr: { role: "status", "aria-live": "polite" } });
+		const button = (key: string, icon: string, onClick: () => void) => {
+			const el = bar.createEl("button", { cls: "btoc-tb-btn", attr: { type: "button" } });
+			setIcon(el, icon);
+			el.addEventListener("click", onClick);
+			this.buttons.set(key, el);
+		};
+		button("search:prev", "chevron-up", () => this.stepSearch(-1));
+		button("search:next", "chevron-down", () => this.stepSearch(1));
+
+		input.addEventListener("input", () => {
+			this.query = input.value;
+			this.updateSearch(true);
+		});
+		input.addEventListener("keydown", (evt) => {
+			if (evt.key === "Enter") {
+				evt.preventDefault();
+				const active = this.matches[this.matchIndex];
+				if ((evt.ctrlKey || evt.metaKey) && active !== undefined) this.actions.open(active, new MouseEvent("click"));
+				else this.stepSearch(evt.shiftKey ? -1 : 1);
+			} else if (evt.key === "Escape") {
+				evt.preventDefault();
+				evt.stopPropagation();
+				if (this.query) {
+					input.value = "";
+					this.query = "";
+					this.updateSearch(false);
+				} else {
+					input.blur();
+				}
+			}
+		});
+	}
+
+	/** Puts the cursor in the search box (the "Find a note in the tree" command, "/" and Ctrl/Cmd+F). */
+	focusSearch(): void {
+		this.searchInput?.focus();
+		this.searchInput?.select();
+	}
+
+	/** Goes to the next or previous match; with no match in this tree, shows the first one found elsewhere. */
+	private stepSearch(delta: 1 | -1): void {
+		if (this.matches.length === 0) {
+			if (delta === 1 && this.elsewhere.length) this.setFocus(this.elsewhere[0]);
+			return;
+		}
+		this.matchIndex = stepMatch(this.matchIndex, this.matches.length, delta);
+		this.updateSearch(true);
+	}
+
+	/**
+	 * Recomputes the matches for the current query against what is drawn, marks them, and (when
+	 * `reveal`) brings the match the search is on into view. That match stays the same one for as
+	 * long as it still matches, so a redraw or a longer query does not jump elsewhere.
+	 */
+	private updateSearch(reveal: boolean): void {
+		const terms = queryTerms(this.query);
+		const searching = terms.length > 0;
+		const previous = this.matches[this.matchIndex] ?? null;
+		this.matches = findMatches(this.drawn, this.query);
+		this.matchIndex = keepMatch(this.matches, previous);
+		const active = this.matches[this.matchIndex] ?? null;
+		const ids = searching ? new Set(this.matches) : null;
+		this.canvas?.setHighlight(ids, active);
+		this.outlineHandle?.setHighlight(ids);
+		if (active !== null) {
+			if (this.canvas && reveal) this.canvas.reveal(active);
+			// An outline row has to be opened to be marked, so the outline always shows its match.
+			const path = this.outlineHandle ? outlinePath(this.outlineItems, active) : null;
+			if (path) this.outlineHandle?.reveal(path);
+		}
+
+		this.elsewhere = [];
+		if (searching && this.matches.length === 0) {
+			const shown = new Set(this.drawn.map((n) => n.id));
+			const found = [...this.plugin.graph.graph.nodes.values()].filter((n) => !shown.has(n.id) && nameMatches(n.name, terms));
+			this.elsewhere = found.sort(compareNodes).map((n) => n.id);
+		}
+		const more = this.elsewhere.length;
+		this.searchStatusEl?.setText(searchStatus(this.query, this.matchIndex, this.matches.length, more));
+		this.searchStatusEl?.toggleClass("is-empty", searching && this.matches.length === 0);
+		const set = (key: string, label: string, enabled: boolean) => {
+			const el = this.buttons.get(key);
+			if (!el?.instanceOf(HTMLButtonElement)) return;
+			el.disabled = !enabled;
+			el.setAttribute("aria-label", label);
+			el.setAttribute("title", label);
+		};
+		set("search:prev", "Previous match (Shift+Enter)", this.matches.length > 0);
+		let next = "Next match (Enter)";
+		if (more > 0) {
+			const name = nameOf(this.plugin.graph.graph, this.elsewhere[0]);
+			next = more > 1 ? `Show ${name}, the first of ${more} matches elsewhere in the vault (Enter)` : `Show ${name}, a match elsewhere in the vault (Enter)`;
+		}
+		set("search:next", next, this.matches.length > 0 || more > 0);
+	}
+
 	private syncToolbar(): void {
 		const active = (key: string, on: boolean) => {
 			const el = this.buttons.get(key);
@@ -232,9 +359,17 @@ export class TreeView extends ItemView {
 			this.removeChild(this.canvas);
 			this.canvas = null;
 		}
+		this.outlineHandle = null;
+		this.outlineItems = [];
+		this.drawn = [];
 		body.empty();
 		body.toggleClass("is-outline", this.state.mode === "outline");
+		this.draw(body);
+		// The search survives a redraw: same query, same match, and the picture is not moved.
+		this.updateSearch(false);
+	}
 
+	private draw(body: HTMLElement): void {
 		const g = this.plugin.graph.graph;
 		const s = this.plugin.settings;
 		const hint = `Add a "${firstProperty(s.parentProperties, "parent")}" or "${firstProperty(s.childProperties, "child")}" property holding a link to another note.`;
@@ -270,10 +405,13 @@ export class TreeView extends ItemView {
 				const lay = layout(g, sub, { orientation: s.orientation, style: s.treeStyle });
 				this.canvas = new TreeCanvas(body, lay, this.actions, sub.focus);
 				this.addChild(this.canvas);
+				this.drawn = readingOrder(lay.nodes, s.orientation === "left-right");
 			} else {
 				const items = outline(g, sub);
 				const large = countItems(items) > LARGE_OUTLINE;
-				renderOutline(body, g, items, this.actions, {
+				this.outlineItems = items;
+				this.drawn = outlineOrder(items).map((id) => ({ id, name: nameOf(g, id) }));
+				this.outlineHandle = renderOutline(body, g, items, this.actions, {
 					focus: sub.focus,
 					collapsed: this.collapsed,
 					expanded: this.expanded,
@@ -283,6 +421,8 @@ export class TreeView extends ItemView {
 			}
 		} catch (err) {
 			log.error("Drawing the tree view failed", err);
+			this.outlineHandle = null;
+			this.drawn = [];
 			body.empty();
 			const el = this.message(body, "Something went wrong while drawing this tree.", "The error was recorded. You can send a report with the button below; you review it first.");
 			el.createEl("button", { text: "Report a problem" }).addEventListener("click", () => this.plugin.openReportModal("Drawing the tree view failed"));

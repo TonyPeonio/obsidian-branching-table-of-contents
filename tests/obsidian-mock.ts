@@ -2,7 +2,6 @@
 // under vitest. Only what the tested code touches is defined. Component is functional so
 // that renderers can be loaded and unloaded in the DOM smoke test.
 export class Plugin {}
-export class ItemView {}
 export class Modal {}
 export class PluginSettingTab {}
 export class Setting {}
@@ -71,6 +70,23 @@ export class Component {
 	registerDomEvent(el: EventTarget, type: string, cb: EventListener, options?: AddEventListenerOptions): void {
 		el.addEventListener(type, cb, options);
 		this.register(() => el.removeEventListener(type, cb, options));
+	}
+}
+
+/** Enough of a view for the tree view to be opened in jsdom: a content element and the leaf's app. */
+export class ItemView extends Component {
+	app: unknown;
+	contentEl: HTMLElement;
+
+	constructor(public leaf: { app?: unknown }) {
+		super();
+		this.app = leaf.app;
+		this.contentEl = document.createElement("div");
+		document.body.appendChild(this.contentEl);
+	}
+
+	setState(): Promise<void> {
+		return Promise.resolve();
 	}
 }
 

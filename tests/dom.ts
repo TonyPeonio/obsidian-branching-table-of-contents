@@ -54,6 +54,9 @@ export function installObsidianDom(): void {
 	proto.empty = function () {
 		while (this.firstChild) this.removeChild(this.firstChild);
 	};
+	(globalThis.Node.prototype as any).setText = function (text: string) {
+		this.textContent = text;
+	};
 	proto.setCssProps = function (props: Record<string, string>) {
 		for (const [k, v] of Object.entries(props)) (this as HTMLElement).style.setProperty(k, v);
 	};

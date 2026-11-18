@@ -7,6 +7,8 @@ const MAX_SCALE = 3;
 const DRAG_THRESHOLD = 4;
 /** Above this many notes, nodes are only created once they come into view (big whole-vault trees). */
 export const LAZY_NODES = 800;
+/** Revealing a note zooms in at least this far, so its name can be read. */
+const READABLE_SCALE = 0.6;
 
 /**
  * Draws a {@link Layout} as an SVG with pan (drag) and zoom (wheel), and wires node
@@ -28,6 +30,10 @@ export class TreeCanvas extends Component {
 	private nodesEl: SVGGElement | null = null;
 	/** Nodes not created yet (lazy mode only). */
 	private undrawn: LayoutNode[] = [];
+	private byId = new Map<string, LayoutNode>();
+	/** Notes a search found (null when no search is on) and the one it is on. */
+	private matches: ReadonlySet<string> | null = null;
+	private activeMatch: string | null = null;
 
 	constructor(
 		private container: HTMLElement,
@@ -63,6 +69,7 @@ export class TreeCanvas extends Component {
 		if (regular.length) edges.createSvg("path", { cls: "btoc-edge" }).setAttribute("d", regular.join(" "));
 		if (irregular.length) edges.createSvg("path", { cls: ["btoc-edge", "is-irregular"] }).setAttribute("d", irregular.join(" "));
 		this.nodesEl = nodes;
+		for (const n of this.lay.nodes) this.byId.set(n.id, n);
 		this.current = this.lay.nodes.some((n) => n.id === this.focus) ? this.focus : (this.lay.nodes[0]?.id ?? null);
 		if (this.lay.nodes.length > LAZY_NODES) {
 			this.undrawn = this.lay.nodes.filter((n) => n.id !== this.current);
@@ -99,6 +106,7 @@ export class TreeCanvas extends Component {
 
 	onunload(): void {
 		this.nodeEls.clear();
+		this.byId.clear();
 		this.undrawn = [];
 		this.nodesEl = null;
 		this.observer?.disconnect();
@@ -114,6 +122,8 @@ export class TreeCanvas extends Component {
 		else if (n.layer < 0) g.addClass("is-ancestor");
 		else g.addClass("is-descendant");
 		if (n.missing) g.addClass("is-missing");
+		if (this.matches?.has(n.id)) g.addClass("is-match");
+		if (n.id === this.activeMatch) g.addClass("is-active-match");
 		g.setAttribute("transform", `translate(${r(n.x - n.w / 2)}, ${r(n.y - n.h / 2)})`);
 		g.setAttribute("tabindex", n.id === this.current ? "0" : "-1");
 		g.setAttribute("role", "link");
@@ -222,8 +232,47 @@ export class TreeCanvas extends Component {
 		el.focus({ preventScroll: true });
 	}
 
+	/**
+	 * Marks the notes a search found and dims the rest; `active` is the match the search is on.
+	 * Null clears the marks. Notes that are drawn later (lazy mode) pick the marks up as well.
+	 */
+	setHighlight(ids: ReadonlySet<string> | null, active: string | null = null): void {
+		if (this.matches) for (const id of this.matches) this.nodeEls.get(id)?.removeClass("is-match", "is-active-match");
+		this.matches = ids;
+		this.activeMatch = ids && active !== null && ids.has(active) ? active : null;
+		this.svg?.toggleClass("is-searching", ids !== null);
+		if (!ids) return;
+		for (const id of ids) this.nodeEls.get(id)?.addClass("is-match");
+		if (this.activeMatch !== null) this.nodeEls.get(this.activeMatch)?.addClass("is-active-match");
+	}
+
+	/**
+	 * Brings a note into view without taking keyboard focus (the search box keeps it): pans to it
+	 * when it is off screen and zooms in when the tree is too small to read. The note becomes the
+	 * tree's Tab stop. Returns false when the note is not in this tree.
+	 */
+	reveal(id: string): boolean {
+		const n = this.byId.get(id);
+		if (!n) return false;
+		this.ensureDrawn(id);
+		this.setCurrent(id);
+		if (this.scale < READABLE_SCALE) {
+			const w = this.container.clientWidth;
+			const h = this.container.clientHeight;
+			if (w > 0 && h > 0) {
+				this.scale = READABLE_SCALE;
+				this.tx = w / 2 - n.x * this.scale;
+				this.ty = h / 2 - n.y * this.scale;
+				this.apply();
+				return true;
+			}
+		}
+		this.scrollIntoView(id);
+		return true;
+	}
+
 	private scrollIntoView(id: string): void {
-		const n = this.lay.nodes.find((x) => x.id === id);
+		const n = this.byId.get(id);
 		const w = this.container.clientWidth;
 		const h = this.container.clientHeight;
 		if (!n || w <= 0 || h <= 0) return;
