@@ -43,8 +43,11 @@ describe("Branching Table of Contents in Obsidian", function () {
 		await $(STYLE_BUTTON).click();
 		await browser.waitUntil(async () => (await treeStyle()) !== before, { timeout: 5000, timeoutMsg: "style did not change" });
 		const phylo = (await treeStyle()) === "phylogenetic";
-		const svgClass = (await $(".btoc-view svg.btoc-svg").getAttribute("class")) ?? "";
-		expect(svgClass.includes("is-phylo")).toBe(phylo);
+		// The setting changes at once; the tree is redrawn only after the settings are saved.
+		await browser.waitUntil(
+			async () => ((await $(".btoc-view svg.btoc-svg").getAttribute("class")) ?? "").includes("is-phylo") === phylo,
+			{ timeout: 5000, timeoutMsg: "the tree was not redrawn in the new style" },
+		);
 		expect(await $(STYLE_BUTTON).getAttribute("aria-pressed")).toBe(String(phylo));
 		await $(STYLE_BUTTON).click();
 		await browser.waitUntil(async () => (await treeStyle()) === before, { timeout: 5000, timeoutMsg: "style did not switch back" });
